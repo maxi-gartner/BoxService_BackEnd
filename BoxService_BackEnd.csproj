@@ -9,7 +9,6 @@
 
     <ItemGroup>
         <Folder Include="Database\" />
-        <Folder Include="Controllers\" />
         <Folder Include="Models\" />
         <Folder Include="Services\" />
         <Folder Include="Repositories\" />
@@ -17,19 +16,6 @@
         <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.12" />
         <PackageReference Include="Npgsql" Version="10.0.3" />
         <PackageReference Include="Supabase" Version="8.1.0" />
-    </ItemGroup>
-
-    <!-- Pipeline viejo (HttpListener), de antes de la migración a ASP.NET
-         Core — Program.cs es el entry point real hoy, este cluster nunca
-         se instancia ni se ejecuta. Se excluye de la build en vez de
-         reescribirlo para que coincida con firmas nuevas (ej. tenantId
-         en los Services) porque es código muerto, no algo que siga
-         vigente. -->
-    <ItemGroup>
-        <Compile Remove="Controllers\**\*.cs" />
-        <Compile Remove="Router\**\*.cs" />
-        <Compile Remove="Server.cs" />
-        <Compile Remove="ResponseHelper.cs" />
     </ItemGroup>
 
     <!-- El proyecto web vive en la raíz: no incluir el proyecto de pruebas. -->
