@@ -31,7 +31,8 @@ namespace BoxService_BackEnd.Repositories
             var result = new List<(Invoice, int, string, string, string)>();
             var totalCount = 0;
 
-            var statusFilter = status == "por-cobrar" ? "AND f.estado = 'issued'" : "";
+            // Protección contra inyección SQL: ver Repositories/SqlFilterAllowlist.cs.
+            var statusFilter = SqlFilterAllowlist.InvoiceStatus(status);
 
             using var conn = DatabaseConnection.GetConnection();
             using var cmd = new NpgsqlCommand($@"

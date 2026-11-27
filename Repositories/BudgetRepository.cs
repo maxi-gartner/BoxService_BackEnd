@@ -43,7 +43,8 @@ namespace BoxService_BackEnd.Repositories
             var result = new List<(Budget, string, string, string)>();
             var totalCount = 0;
 
-            var statusFilter = status == "pendientes" ? "AND p.estado IN ('draft', 'sent')" : "";
+            // Protección contra inyección SQL: ver Repositories/SqlFilterAllowlist.cs.
+            var statusFilter = SqlFilterAllowlist.BudgetStatus(status);
 
             using var conn = DatabaseConnection.GetConnection();
 
