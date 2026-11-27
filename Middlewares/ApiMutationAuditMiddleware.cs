@@ -1,7 +1,7 @@
 using BoxService_BackEnd.Repositories;
 using Microsoft.AspNetCore.Routing;
 
-namespace BoxService_BackEnd.Api;
+namespace BoxService_BackEnd.Middlewares;
 
 public sealed class ApiMutationAuditMiddleware(
     RequestDelegate next,

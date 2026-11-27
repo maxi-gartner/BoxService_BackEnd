@@ -5,6 +5,7 @@ using BoxService_BackEnd.Api;
 using BoxService_BackEnd.Data;
 using BoxService_BackEnd.Database;
 using BoxService_BackEnd.DTOs;
+using BoxService_BackEnd.Middlewares;
 using BoxService_BackEnd.Models;
 using BoxService_BackEnd.Repositories;
 using BoxService_BackEnd.Services;
@@ -238,6 +239,22 @@ builder.Services.AddSingleton<ArgAutosCatalogService>();
 
 var app = builder.Build();
 
+// ── A partir de acá: el "index router" — pipeline + mapa de rutas ────
+// Orden real en que corre cada request (en el mismo orden que las líneas
+// de abajo, de arriba hacia abajo):
+//   1. Middlewares/SecurityHeadersMiddleware   → cabeceras de seguridad
+//   2. UseExceptionHandler                     → excepción no manejada → 500 JSON
+//   3. UseRouting + UseCors + UseRateLimiter   → qué endpoint matchea
+//   4. UseStatusCodePages                      → respuesta vacía → JSON
+//   5. UseAuthentication                       → valida el JWT
+//   6. Middlewares/ApiMutationAuditMiddleware  → audita mutaciones
+//   7. UseAuthorization                        → RequireRole declarativo
+//   8. Middlewares/RouteAuthorizationMiddleware → reglas finas por path/rol
+//   9. Endpoints (más abajo: Api/*Endpoints.cs) → Service → Repository → DB
+// Después de esto, cada recurso tiene su propio Api/XxxEndpoints.cs con el
+// mismo nombre que su Service/Repository (VehicleEndpoints → VehicleService
+// → VehicleRepository, etc.) — el flujo es igual para cualquiera de ellos.
+
 // ── Conexión compartida para el código viejo ──────────────────────────
 // Server.cs (HttpListener) llamaba esto mismo antes de arrancar. Los
 // Repositories de los módulos todavía no migrados a PostgresConnectionFactory
@@ -255,21 +272,7 @@ if (args.Contains("--setup-db", StringComparer.OrdinalIgnoreCase))
     return;
 }
 
-// OnStarting conserva estas cabeceras incluso si el manejador global limpia
-// la respuesta. Sólo raíz y health son respuestas públicas no sensibles.
-app.Use(async (context, next) =>
-{
-    var path = context.Request.Path.Value?.TrimEnd('/') ?? "";
-    var publicRead = (HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method))
-        && (path == "" || path.Equals("/health", StringComparison.OrdinalIgnoreCase));
-    context.Response.OnStarting(() =>
-    {
-        context.Response.Headers.XContentTypeOptions = "nosniff";
-        if (!publicRead) context.Response.Headers.CacheControl = "no-store";
-        return Task.CompletedTask;
-    });
-    await next();
-});
+app.UseMiddleware<SecurityHeadersMiddleware>();
 
 app.UseExceptionHandler(errorApp =>
 {
@@ -300,94 +303,7 @@ app.UseAuthentication();
 app.UseMiddleware<ApiMutationAuditMiddleware>();
 app.UseAuthorization();
 
-app.Use(async (context, next) =>
-{
-    var path = context.Request.Path.Value?.TrimEnd('/') ?? "";
-    var isPublicRoute = path == "" || path.StartsWith("/health") || path == "/auth/login"
-        || path == "/auth/forgot-password" || path == "/auth/reset-password" || path == "/auth/logout"
-        || path == "/portal/auth/google";
-
-    if (!isPublicRoute && context.User.Identity?.IsAuthenticated != true)
-    {
-        context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-        await context.Response.WriteAsJsonAsync(ApiEnvelope<object>.Fail(401, "Missing or invalid bearer token."));
-        return;
-    }
-
-    var isCatalogWrite = path.StartsWith("/catalog", StringComparison.OrdinalIgnoreCase)
-        && !HttpMethods.IsGet(context.Request.Method);
-    var role = context.User.FindFirst("role")?.Value;
-    if (isCatalogWrite && role is not ("dueno" or "superadmin"))
-    {
-        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-        await context.Response.WriteAsJsonAsync(ApiEnvelope<object>.Fail(403, "No tenés permisos para modificar el catálogo."));
-        return;
-    }
-
-    // El portal del cliente (role "customer") es un mundo aparte del
-    // staff: solo puede pisar /portal/*, y nada del staff puede pisar
-    // /portal/* salvo que sea "customer". Sin esto, cualquier JWT
-    // autenticado (de cualquier lado) entraría a todo lo demás, porque
-    // el resto de las rutas de acá arriba solo chequean IsAuthenticated.
-    var isPortalRoute = path.StartsWith("/portal", StringComparison.OrdinalIgnoreCase)
-        && path != "/portal/auth/google";
-    if (!isPublicRoute)
-    {
-        if (isPortalRoute && role != "customer")
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(ApiEnvelope<object>.Fail(403, "Esto es solo para el portal del cliente."));
-            return;
-        }
-
-        if (!isPortalRoute && role == "customer")
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(ApiEnvelope<object>.Fail(403, "Esto es solo para el equipo del taller."));
-            return;
-        }
-    }
-
-    // ── Multi-tenant: superadmin administra talleres, no es "como un
-    // tenant" él mismo — no tiene tenantId propio, así que no puede pisar
-    // las rutas operativas de un taller puntual (clients/vehicles/
-    // budgets/services/invoices/catalog/sucursales), solo las de
-    // administración. Al revés: dueno/empleado no pueden pisar /tenants
-    // ni /admin, eso es solo de superadmin.
-    var isAdminRoute = path.StartsWith("/tenants", StringComparison.OrdinalIgnoreCase)
-        || path.StartsWith("/admin", StringComparison.OrdinalIgnoreCase);
-    var isUsersRoute = path.Equals("/users", StringComparison.OrdinalIgnoreCase)
-        || path.StartsWith("/users/", StringComparison.OrdinalIgnoreCase);
-    var isSuperadminAllowed = isPublicRoute || isAdminRoute || isUsersRoute || path == "/auth/me";
-
-    if (!isPublicRoute && role == "superadmin" && !isSuperadminAllowed)
-    {
-        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-        await context.Response.WriteAsJsonAsync(ApiEnvelope<object>.Fail(403, "Esto es de un taller puntual — superadmin administra talleres, no opera uno."));
-        return;
-    }
-
-    if (!isPublicRoute && role is "dueno" or "empleado" && isAdminRoute)
-    {
-        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-        await context.Response.WriteAsJsonAsync(ApiEnvelope<object>.Fail(403, "Esto es solo para superadmin."));
-        return;
-    }
-
-    // Sucursales y usuarios: dar de alta/editar es solo del dueño, no del
-    // empleado (mismo criterio que ya aplica el catalog-write de arriba).
-    var isSucursalWrite = path.StartsWith("/sucursales", StringComparison.OrdinalIgnoreCase)
-        && !HttpMethods.IsGet(context.Request.Method);
-    var isUsersWrite = isUsersRoute && !HttpMethods.IsGet(context.Request.Method);
-    if (role == "empleado" && (isSucursalWrite || isUsersWrite))
-    {
-        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-        await context.Response.WriteAsJsonAsync(ApiEnvelope<object>.Fail(403, "Esto es solo para el dueño del taller."));
-        return;
-    }
-
-    await next();
-});
+app.UseMiddleware<RouteAuthorizationMiddleware>();
 
 app.MapGet("/", () => ApiEnvelope<object>.Ok(new
 {
@@ -505,70 +421,7 @@ app.MapGet("/auth/me", (HttpContext context, TenantRepository tenantRepository) 
     });
 });
 
-// ── Clientes ───────────────────────────────────────────────────────
-// Primer módulo funcional migrado de verdad al pipeline de ASP.NET Core.
-// Reutiliza el ClientService/ClientRepository ya existentes (la lógica de
-// negocio no cambia) — lo único nuevo acá es la capa HTTP: antes recibía
-// HttpListenerRequest/Response, ahora habla el contrato REST que ya espera
-// el frontend nuevo (web/docs/API_CONTRACT.md), vía ClientDto/VehicleDto.
-
-app.MapGet("/clients", (int? page, int? pageSize, string? search, HttpContext context, ClientService service) =>
-{
-    var (items, total) = service.ListPaged(context.TenantId(), page ?? 1, pageSize ?? 25, search);
-    return ApiEnvelope<object>.Ok(new PagedResult<ClientDto>
-    {
-        Items = items.Select(ClientDto.FromModel).ToList(),
-        Page = page ?? 1,
-        PageSize = pageSize ?? 25,
-        TotalCount = total
-    });
-}).RequireAuthorization();
-
-app.MapGet("/clients/{id:int}", (int id, HttpContext context, ClientService service) =>
-{
-    var client = service.GetById(id, context.TenantId());
-    return client is null
-        ? Results.Json(ApiEnvelope<object>.Fail(404, "Client not found."), statusCode: StatusCodes.Status404NotFound)
-        : Results.Ok(ApiEnvelope<object>.Ok(ClientDto.FromModel(client)));
-}).RequireAuthorization();
-
-app.MapGet("/clients/{id:int}/vehicles", (int id, HttpContext context, ClientService service, VehicleRepository vehicleRepository) =>
-{
-    var tenantId = context.TenantId();
-    var client = service.GetById(id, tenantId);
-    if (client is null)
-    {
-        return Results.Json(ApiEnvelope<object>.Fail(404, "Client not found."), statusCode: StatusCodes.Status404NotFound);
-    }
-
-    var vehicles = vehicleRepository.GetByClientId(id, tenantId).Select(v => VehicleDto.FromModel(v));
-    return Results.Ok(ApiEnvelope<object>.Ok(vehicles));
-}).RequireAuthorization();
-
-app.MapPost("/clients", (ClientCreateRequest request, HttpContext context, ClientService service) =>
-{
-    try
-    {
-        var created = service.Create(context.TenantId(), request);
-        return Results.Json(
-            ApiEnvelope<object>.Ok(ClientDto.FromModel(created)),
-            statusCode: StatusCodes.Status201Created
-        );
-    }
-    catch (ArgumentException ex)
-    {
-        return Results.Json(ApiEnvelope<object>.Fail(400, ex.Message), statusCode: StatusCodes.Status400BadRequest);
-    }
-}).RequireAuthorization();
-
-app.MapPatch("/clients/{id:int}", (int id, ClientUpdateRequest request, HttpContext context, ClientService service) =>
-{
-    var result = service.Update(id, context.TenantId(), request);
-    return result.ok
-        ? Results.Ok(ApiEnvelope<object>.Ok(new { message = "Client updated" }))
-        : Results.Json(ApiEnvelope<object>.Fail(result.notFound ? 404 : 400, result.error), statusCode: result.notFound ? 404 : 400);
-}).RequireAuthorization();
-
+app.MapClientEndpoints();
 app.MapVehicleEndpoints();
 app.MapBudgetEndpoints();
 app.MapServiceEndpoints();

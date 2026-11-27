@@ -4,6 +4,7 @@ using System.IO;
 using System.Net.Http;
 using System.Threading.Tasks;
 using BoxService_BackEnd.Api;
+using BoxService_BackEnd.Middlewares;
 using BoxService_BackEnd.Repositories;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
